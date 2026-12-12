@@ -337,7 +337,10 @@ _TEMPLATE_CAPTION = """📊 杭州剧本杀热度榜 · {date}
 
 def _template_caption(board: DailyBoard, caption_parsed: list[RankedScript] | None = None) -> str:
     top1 = board.items[0].title if board.items else "——"
-    summary = "\n".join(f"{it.rank}. {it.title}" for it in board.items)
+    summary = "\n".join(
+        f"{it.rank}. {it.title}（游玩时长：{it.duration}）" if it.duration else f"{it.rank}. {it.title}"
+        for it in board.items
+    )
     parsed_line = ""
     if caption_parsed:
         names = "、".join(f"《{it.title}》" for it in caption_parsed)

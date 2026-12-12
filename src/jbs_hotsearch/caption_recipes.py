@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+
 from dataclasses import dataclass
 from datetime import date
 from typing import Any, Callable
@@ -71,6 +72,14 @@ NO_GUESS_TYPE_RULE = (
     "适合人群相关描述，只陈述热度与组局数据。\n"
 )
 
+# 游玩时长规则：榜单给「游玩时长」字段时（如「5小时」），文案里要点出来，
+# 方便读者判断能不能在一个下午/晚上打完；没给的那个本不要写时长、更不要编造。
+# 内置配方与线上配方共用此占位符。
+DURATION_RULE = (
+    "写文案时，对上面标了【游玩时长】的剧本要点出时长（如「5小时」「4.5小时」），"
+    "让读者知道要留多少时间；时长只能照抄给定值，没标时长的剧本不要写、也不要编造时长。\n"
+)
+
 BUILTIN_USER = (
     "以下是今天（{date}）的杭州剧本杀热度榜 Top{top_n}：\n"
     "{summary}\n\n"
@@ -80,7 +89,7 @@ BUILTIN_USER = (
     "3. 结尾 3-5 个话题标签，如 #剧本杀 #杭州剧本杀 #周末去哪儿\n"
     "{parsed_hint}"
     + NO_INDUCE_RULE
-    + "\n{no_guess_type_rule}\n"
+    + "\n{no_guess_type_rule}\n{duration_rule}\n"
     "直接输出文案，不要任何解释或前后缀。"
 )
 
@@ -277,8 +286,10 @@ def build_context(
         suffix = f"，{meta}" if meta else ""
         # 类型必须来自真实标签：LLM 会凭剧名把推理本写成情感本、把悬疑本写成恐怖本。
         tags = "/".join(it.tags) if it.tags else "无"
+        # 游玩时长：只有榜单真给了才写进去，缺的不编造（口径同「未开分」）。
+        duration = f"；游玩时长：{it.duration}" if it.duration else ""
         lines.append(
-            f"{it.rank}. {it.title}（热度 {it.hot_score:.0f}{suffix}；类型标签：{tags}）"
+            f"{it.rank}. {it.title}（热度 {it.hot_score:.0f}{suffix}；类型标签：{tags}{duration}）"
         )
 
     parsed_names = "、".join(it.title for it in caption_parsed)
@@ -304,6 +315,7 @@ def build_context(
         "parsed_hint": parsed_hint,
         "parsed_names": parsed_names,
         "no_guess_type_rule": NO_GUESS_TYPE_RULE,
+        "duration_rule": DURATION_RULE,
         "_parsed": caption_parsed,  # 供模板兜底使用，不参与 format
     }
 
@@ -390,6 +402,28 @@ def _genre_hallucinated(text: str, board: DailyBoard) -> bool:
     return any(w in text and w not in allowed for w in _GENRE_WORDS)
 
 
+# 文案里写成「X小时」「X.5小时」这类时，数值必须来自榜单真实时长，防 LLM 编造。
+_DURATION_NUM_RE = re.compile(r"(\d+(?:\.\d+)?)\s*小时")
+
+
+def _duration_hallucinated(text: str, board: DailyBoard) -> bool:
+    """文案里的时长数值是否都不是榜单给过的（给过的照抄没问题）。"""
+    allowed = set()
+    for it in board.items:
+        if it.duration:
+            for m in _DURATION_NUM_RE.finditer(it.duration):
+                allowed.add(m.group(1))
+    if not allowed:
+        # 榜单一个时长都没给：文案里出现任何「X小时」都算编造
+        return bool(_DURATION_NUM_RE.search(text))
+    seen = {m.group(1) for m in _DURATION_NUM_RE.finditer(text)}
+    return any(n not in allowed for n in seen)
+
+
+def _facts_hallucinated(text: str, board: DailyBoard) -> bool:
+    return _genre_hallucinated(text, board) or _duration_hallucinated(text, board)
+
+
 # ─────────── 对外主入口 ────────────────────────────────────────────
 def gen_daily_caption(
     cfg: Config,
@@ -408,21 +442,22 @@ def gen_daily_caption(
     prompt = render_prompt(recipe, ctx)
     text = _call_llm(cfg, recipe, system, prompt)
 
-    # 类型词硬校验：LLM 偶尔不听 prompt 的话，仍把推理本写成情感本。
-    # 有一次纠正机会；再犯就走模板兜底（模板不描述类型），保证不输出错误类型。
-    if text and _genre_hallucinated(text, board):
-        logger.warning("文案出现非真实标签的类型词，重试一次：%s", text[:120])
+    # 事实硬校验：LLM 偶尔不听 prompt，把推理本写成情感本、或编造没给的时长。
+    # 有一次纠正机会；再犯就走模板兜底（模板只照抄标签/时长），保证不输出错误事实。
+    if text and _facts_hallucinated(text, board):
+        logger.warning("文案出现非真实标签的类型词或编造的时长，重试一次：%s", text[:120])
         text = _call_llm(
             cfg,
             recipe,
             system,
             prompt
-            + "\n【硬性要求】每本后面的【类型标签】是唯一事实来源；"
-            "标签写「推理」就不能写「情感」，写「悬疑」就不能写「恐怖」。"
-            "任何未出现在标签里的类型词必须删掉重写。",
+            + "\n【硬性要求】每本后面的【类型标签】和【游玩时长】是唯一事实来源；"
+            "标签写「推理」就不能写「情感」，写「悬疑」就不能写「恐怖」；"
+            "时长只能照抄给定数值，没标时长的剧本不要写时长。"
+            "任何未出现在标签/时长里的类型词或时长数字必须删掉重写。",
         )
-        if text and _genre_hallucinated(text, board):
-            logger.warning("重试后仍有错误类型，回退模板文案")
+        if text and _facts_hallucinated(text, board):
+            logger.warning("重试后仍有错误事实，回退模板文案")
             text = None
 
     if text:
