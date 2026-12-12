@@ -60,6 +60,17 @@ NO_INDUCE_RULE = (
     "也不得出现「私信」「微信」「加我」「扫码」「公众号」等站外导流词；只陈述信息。"
 )
 
+# 剧本类型只能来自真实标签（米圈 scriptTag → RankedScript.tags）。
+# LLM 会凭剧名瞎猜类型：同一本《五三！》12-08 被写成「沉浸式情感戏」、
+# 12-11 又被写成「硬核推理」，而榜单 tags 一直都是「架空/推理/设定/进阶」。
+# 规则与 build_context 的「类型标签」字段配套，内置配方与线上配方共用此占位符。
+NO_GUESS_TYPE_RULE = (
+    "剧本的类型、题材、机制、难度只能按上面每本后面的【类型标签】原样陈述，"
+    "严禁根据剧本名、热度或常识自行推断或替换（标签是「推理」就不能写成「情感」，"
+    "标签是「悬疑」就不能写成「恐怖」）；标签为「无」时不要写任何类型、题材、机制、"
+    "适合人群相关描述，只陈述热度与组局数据。\n"
+)
+
 BUILTIN_USER = (
     "以下是今天（{date}）的杭州剧本杀热度榜 Top{top_n}：\n"
     "{summary}\n\n"
@@ -69,7 +80,7 @@ BUILTIN_USER = (
     "3. 结尾 3-5 个话题标签，如 #剧本杀 #杭州剧本杀 #周末去哪儿\n"
     "{parsed_hint}"
     + NO_INDUCE_RULE
-    + "\n"
+    + "\n{no_guess_type_rule}\n"
     "直接输出文案，不要任何解释或前后缀。"
 )
 
@@ -264,7 +275,11 @@ def build_context(
     for it in board.items:
         meta = meta_fn(it)
         suffix = f"，{meta}" if meta else ""
-        lines.append(f"{it.rank}. {it.title}（热度 {it.hot_score:.0f}{suffix}）")
+        # 类型必须来自真实标签：LLM 会凭剧名把推理本写成情感本、把悬疑本写成恐怖本。
+        tags = "/".join(it.tags) if it.tags else "无"
+        lines.append(
+            f"{it.rank}. {it.title}（热度 {it.hot_score:.0f}{suffix}；类型标签：{tags}）"
+        )
 
     parsed_names = "、".join(it.title for it in caption_parsed)
     if caption_parsed:
@@ -288,6 +303,7 @@ def build_context(
         "summary": "\n".join(lines),
         "parsed_hint": parsed_hint,
         "parsed_names": parsed_names,
+        "no_guess_type_rule": NO_GUESS_TYPE_RULE,
         "_parsed": caption_parsed,  # 供模板兜底使用，不参与 format
     }
 
@@ -360,6 +376,20 @@ def _call_llm(cfg: Config, recipe: Recipe, system: str, user: str) -> str | None
         return None
 
 
+# 核心类型词：出现即必须能在当天榜单的真实 tags 里找到，否则判为 LLM 凭剧名编造。
+# 只收类型名词，不收「沉浸/硬核/国风/烧脑」这类描述词，避免误伤正常文风。
+_GENRE_WORDS = (
+    "情感", "推理", "悬疑", "恐怖", "惊悚", "欢乐", "机制",
+    "还原", "立意", "古风", "中式", "日式", "架空",
+)
+
+
+def _genre_hallucinated(text: str, board: DailyBoard) -> bool:
+    """文案里是否有榜单 tags 根本没给的类型词（如把推理本写成情感本）。"""
+    allowed = {t for it in board.items for t in it.tags}
+    return any(w in text and w not in allowed for w in _GENRE_WORDS)
+
+
 # ─────────── 对外主入口 ────────────────────────────────────────────
 def gen_daily_caption(
     cfg: Config,
@@ -375,7 +405,26 @@ def gen_daily_caption(
 
     model = recipe.model or cfg.llm_model
     system = recipe.system_prompt or BUILTIN_SYSTEM
-    text = _call_llm(cfg, recipe, system, render_prompt(recipe, ctx))
+    prompt = render_prompt(recipe, ctx)
+    text = _call_llm(cfg, recipe, system, prompt)
+
+    # 类型词硬校验：LLM 偶尔不听 prompt 的话，仍把推理本写成情感本。
+    # 有一次纠正机会；再犯就走模板兜底（模板不描述类型），保证不输出错误类型。
+    if text and _genre_hallucinated(text, board):
+        logger.warning("文案出现非真实标签的类型词，重试一次：%s", text[:120])
+        text = _call_llm(
+            cfg,
+            recipe,
+            system,
+            prompt
+            + "\n【硬性要求】每本后面的【类型标签】是唯一事实来源；"
+            "标签写「推理」就不能写「情感」，写「悬疑」就不能写「恐怖」。"
+            "任何未出现在标签里的类型词必须删掉重写。",
+        )
+        if text and _genre_hallucinated(text, board):
+            logger.warning("重试后仍有错误类型，回退模板文案")
+            text = None
+
     if text:
         return CaptionResult(caption=text, source="llm", recipe=recipe, model=model)
 
